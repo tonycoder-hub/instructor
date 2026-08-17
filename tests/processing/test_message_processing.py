@@ -90,7 +90,8 @@ class TestMergeConsecutiveMessages:
 
     def test_consecutive_none_content(self):
         """Consecutive same-role messages with content=None (e.g. tool-call-only
-        assistant turns) must not crash the merge."""
+        assistant turns) must not crash the merge, and each turn keeps its own
+        tool calls instead of being folded together."""
         messages = [
             {"role": "user", "content": "hi"},
             {
@@ -105,9 +106,135 @@ class TestMergeConsecutiveMessages:
             },
         ]
         result = merge_consecutive_messages(messages)
-        assert len(result) == 2
+        assert len(result) == 3
         assert result[0]["role"] == "user"
         assert result[1]["role"] == "assistant"
+        assert result[1]["tool_calls"] == [{"id": "call_1"}]
+        assert result[2]["role"] == "assistant"
+        assert result[2]["tool_calls"] == [{"id": "call_2"}]
+
+    def test_preserves_assistant_tool_calls(self):
+        """An assistant tool-call turn keeps its `tool_calls` (see #2526)."""
+        tool_calls = [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"},
+            }
+        ]
+        messages = [
+            {"role": "user", "content": "find it"},
+            {"role": "assistant", "content": None, "tool_calls": tool_calls},
+        ]
+        result = merge_consecutive_messages(messages)
+        assert len(result) == 2
+        assert result[1]["tool_calls"] == tool_calls
+        # A tool-call-only turn must not push the rest of the conversation
+        # into content-part form.
+        assert result[0]["content"] == "find it"
+
+    def test_preserves_tool_role_tool_call_id(self):
+        """Tool results keep their `tool_call_id` and stay separate messages."""
+        messages = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_1"}, {"id": "call_2"}],
+            },
+            {"role": "tool", "content": "first", "tool_call_id": "call_1"},
+            {"role": "tool", "content": "second", "tool_call_id": "call_2"},
+        ]
+        result = merge_consecutive_messages(messages)
+        assert len(result) == 3
+        assert result[1] == {
+            "role": "tool",
+            "content": "first",
+            "tool_call_id": "call_1",
+        }
+        assert result[2] == {
+            "role": "tool",
+            "content": "second",
+            "tool_call_id": "call_2",
+        }
+
+    def test_does_not_merge_across_tool_call_boundary(self):
+        """A plain assistant turn is not folded into a tool-call turn."""
+        messages = [
+            {"role": "assistant", "content": "calling", "tool_calls": [{"id": "c1"}]},
+            {"role": "assistant", "content": "done"},
+        ]
+        result = merge_consecutive_messages(messages)
+        assert len(result) == 2
+        assert result[0]["content"] == "calling"
+        assert result[0]["tool_calls"] == [{"id": "c1"}]
+        assert result[1] == {"role": "assistant", "content": "done"}
+
+    def test_merges_plain_messages_around_tool_exchange(self):
+        """Plain adjacent messages still merge when tool history is present."""
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "user", "content": "World"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "content": "result", "tool_call_id": "c1"},
+            {"role": "assistant", "content": "Here"},
+            {"role": "assistant", "content": "you go"},
+        ]
+        result = merge_consecutive_messages(messages)
+        assert [message["role"] for message in result] == [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ]
+        assert result[0]["content"] == "Hello\n\nWorld"
+        assert result[1]["tool_calls"] == [{"id": "c1"}]
+        assert result[2]["tool_call_id"] == "c1"
+        assert result[3]["content"] == "Here\n\nyou go"
+
+    def test_preserves_legacy_function_call_fields(self):
+        """Legacy `function_call` and `name` survive and block merging."""
+        messages = [
+            {
+                "role": "assistant",
+                "content": "",
+                "function_call": {"name": "lookup", "arguments": "{}"},
+            },
+            {"role": "function", "content": "result", "name": "lookup"},
+            {"role": "function", "content": "other", "name": "search"},
+        ]
+        result = merge_consecutive_messages(messages)
+        assert len(result) == 3
+        assert result[0]["function_call"] == {"name": "lookup", "arguments": "{}"}
+        assert result[1]["name"] == "lookup"
+        assert result[2]["name"] == "search"
+
+    def test_does_not_merge_named_participants(self):
+        """Named speakers stay distinct, but same-name turns still merge."""
+        messages = [
+            {"role": "user", "content": "Hi", "name": "alice"},
+            {"role": "user", "content": "Hey", "name": "bob"},
+            {"role": "user", "content": "Again", "name": "bob"},
+        ]
+        result = merge_consecutive_messages(messages)
+        assert len(result) == 2
+        assert result[0] == {"role": "user", "content": "Hi", "name": "alice"}
+        assert result[1] == {"role": "user", "content": "Hey\n\nAgain", "name": "bob"}
+
+    def test_does_not_mutate_input_messages(self):
+        """Merging list content must not write into the caller's own lists."""
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+            {"role": "user", "content": [{"type": "text", "text": "World"}]},
+        ]
+        result = merge_consecutive_messages(messages)
+        assert len(result[0]["content"]) == 2
+        assert messages[0]["content"] == [{"type": "text", "text": "Hello"}]
+
+    def test_preserves_unknown_provider_fields(self):
+        """Fields outside the OpenAI chat schema are passed through untouched."""
+        messages = [{"role": "assistant", "content": "partial", "prefix": True}]
+        result = merge_consecutive_messages(messages)
+        assert result == [{"role": "assistant", "content": "partial", "prefix": True}]
 
 
 class TestGetMessageContent:

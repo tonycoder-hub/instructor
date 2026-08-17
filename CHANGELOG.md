@@ -9,6 +9,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+- **v2 tool-call history**: Keep `tool_calls`, `tool_call_id`, `name`, `function_call`, and any other message fields when `merge_consecutive_messages` rebuilds a conversation, and stop folding together messages that answer or issue tool calls. Replayed tool exchanges now survive OpenAI-compatible, Mistral, and Writer JSON/Markdown-JSON request preparation instead of arriving at the provider without their tool bindings. ([#2526](https://github.com/567-labs/instructor/issues/2526))
+
 ## [1.16.0] - 2026-08-09
 
 ### Added

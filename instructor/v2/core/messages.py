@@ -69,32 +69,55 @@ def dump_message(message: ChatCompletionMessage) -> ChatCompletionMessageParam:
     return ret
 
 
+# Fields that bind a message to a specific tool/function call. A message
+# carrying any of them cannot be folded into a neighbour without breaking that
+# binding, so they act as merge boundaries.
+_TOOL_PROTOCOL_FIELDS = ("tool_calls", "tool_call_id", "function_call")
+
+# Roles whose messages always answer one specific call and therefore never
+# merge, even if a caller omits `tool_call_id`.
+_UNMERGEABLE_ROLES = frozenset({"tool", "function"})
+
+
+def _is_flat_content(content: Any) -> bool:
+    return content is None or isinstance(content, str)
+
+
+def _can_merge(previous: dict[str, Any], message: dict[str, Any], role: str) -> bool:
+    """Return whether `message` can be folded into the preceding `previous`."""
+    if role != previous.get("role") or role in _UNMERGEABLE_ROLES:
+        return False
+    if previous.get("name") != message.get("name"):
+        return False
+    return not any(
+        previous.get(field) is not None or message.get(field) is not None
+        for field in _TOOL_PROTOCOL_FIELDS
+    )
+
+
 def merge_consecutive_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not messages:
         return []
 
-    message_count = len(messages)
+    # `None` content marks a tool-call-only assistant turn, so it must not drag
+    # the whole conversation into content-part form.
+    flat_string = all(
+        _is_flat_content(message.get("content", "")) for message in messages
+    )
+
     new_messages: list[dict[str, Any]] = []
-    flat_string = True
-    for message in messages[: min(10, message_count)]:
-        if not isinstance(message.get("content", ""), str):
-            flat_string = False
-            break
-
-    if flat_string and message_count > 10:
-        flat_string = all(
-            isinstance(message.get("content", ""), str) for message in messages[10:]
-        )
-
     for message in messages:
         role = message.get("role", "user")
         new_content = message.get("content", "")
         if new_content is None:
             new_content = ""
-        if not flat_string and isinstance(new_content, str):
-            new_content = [{"type": "text", "text": new_content}]
+        if not flat_string:
+            if isinstance(new_content, str):
+                new_content = [{"type": "text", "text": new_content}]
+            elif isinstance(new_content, list):
+                new_content = list(new_content)
 
-        if new_messages and role == new_messages[-1]["role"]:
+        if new_messages and _can_merge(new_messages[-1], message, role):
             if flat_string:
                 new_messages[-1]["content"] += f"\n\n{new_content}"
             elif isinstance(new_content, list):
@@ -102,7 +125,10 @@ def merge_consecutive_messages(messages: list[dict[str, Any]]) -> list[dict[str,
             else:
                 new_messages[-1]["content"].append(new_content)
         else:
-            new_messages.append({"role": role, "content": new_content})
+            new_message = dict(message)
+            new_message["role"] = role
+            new_message["content"] = new_content
+            new_messages.append(new_message)
 
     return new_messages
 
